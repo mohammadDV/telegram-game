@@ -14,13 +14,18 @@ local function matchUsers(queueKey, pubSubChannel, minUsers, minScore, lobbyId, 
         local lobby = {
             id = lobbyId,
             participants = users,
-            created_at = UserScore
+            created_at = userScore,
             state = 'started'
         }
 
         local lobbyJson = cjson.encode(lobby)
         redis.call('JSON.SET', 'lobby:' ..lobbyId, '.', lobbyJson)
 
+        for ii, theUserId in ipairs(users) do
+            if redis.call('EXISTS', 'account:' .. theUserId) > 0 then
+                redis.call('JSON.SET', 'account:' .. theUserId, '.current_lobby', cjson.encode(lobby))
+            end
+        end
 
         redis.call('PUBLISH', pubSubChannel, lobbyId .. ':' .. table.concat(users, ','))
         return {true, lobbyId, users}

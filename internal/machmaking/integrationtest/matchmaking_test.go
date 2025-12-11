@@ -55,6 +55,24 @@ func TestMatchmaking(t *testing.T) {
 
 }
 
+type CCounter[T comparable] struct {
+	sync.Mutex
+	counter map[T]int
+}
+
+func newCCounter[T comparable]() CCounter[T] {
+	return CCounter[T]{
+		Mutex: sync.Mutex{},
+		counter: make(map[T]int),
+	}
+}
+
+func (l *CCounter[T]) Incr(id T) {
+	l.Mutex.Lock()
+	defer l.Mutex.Unlock()
+	l.counter[id]++
+}
+
 func TestMatchmakingWithManyLobbies(t *testing.T) {
 	// if !testhelper.IsIntegration() {
 	// 	t.Skip("integration test")
@@ -65,19 +83,28 @@ func TestMatchmakingWithManyLobbies(t *testing.T) {
 	redisClient, err := redis.NewRedisClient(fmt.Sprintf("localhost:%s", redisPort))
 	assert.NoError(t, err)
 
+	lobbyRepository := repository.NewLobbyRedisRepository(redisClient)
+	accRepository := repository.NewLobbyRedisRepository(redisClient)
 
-	mm := machmaking.NewRedisMatchmaking(redisClient, repository.NewLobbyRedisRepository(redisClient)) 
+	accRepository.Save(ctx, entity.Account{
+		ID: 100,
+		FirstName: "test", 
+	})
+
+	mm := machmaking.NewRedisMatchmaking(redisClient, lobbyRepository) 
 		
-	counter := newLobbyCounter()
+	counter := newCCounter[string]()
+	uCounter := newCCounter[int64]()
 	var wg sync.WaitGroup
 	testJoin := func(id int64) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			lobby, err := mm.Join(ctx, id, timeout)
+			lobby, created , err := mm.Join(ctx, id, timeout)
 			assert.NoError(t, err)
-			assert.NotEqual(t, "", lobby)
-			counter.Incr(lobby.ID)
+			if created {
+				counter.Incr(lobby.ID)
+			}
 			wg.Done()
 		}()
 
@@ -90,10 +117,35 @@ func TestMatchmakingWithManyLobbies(t *testing.T) {
 	wg.Wait()
 
 	assert.Equal(t, counter.counter, 200)
-	for _, count := range counter.counter {
+	for lobbyId, count := range counter.counter {
+		if count != 5 {
+			lobby, err := lobbyRepository.Get(ctx, entity.NewID("lobby", lobbyId))
+			assert.NoError(t, err)
+			fmt.Println(lobby)
+		}
 		assert.Equal(t, 5, count)
 	}
 
+	// count the number of users in each lobby only 5
+	for lobbyId, count := range counter.counter {
+		lobby, err := lobbyRepository.Get(context.Background(), entity.NewID("lobby", lobbyId))
+		assert.NoError(t, err)
+
+		assert.Equal(t, 5, len(lobby.Participants))
+		for _, participant := range lobby.Participants {
+			uCounter.Incr(participant)
+		}
+	}
+
+	// check if each user joined only one lobby
+	for _, count := range uCounter.counter {
+		assert.Equal(t, 1, count)
+	}
+
+	acc, err := accRepository.Get(context.Background(), entity.NewID("account", 100))
+	assert.NoError(t, err)
+	assert.NotEqual(t, "", acc.CurrentLobby)
+ 
 }
 
 func zCount(ctx context.Context, redisClient rueidis.Client, key string) int64 {

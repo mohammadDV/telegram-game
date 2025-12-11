@@ -7,6 +7,7 @@ import (
 )
 
 const (
+	DefaultMatchmakingLoadInterval = time.Second * 2 
 	DefaultInputTimeout = time.Second * 30
 	DefaultTimeoutText = "Timeout, please do it now"
 
@@ -21,4 +22,5 @@ func getAccount(c telebot.Context) entity.Account {
 var (
 	selector = &telebot.ReplyMarkup{}
 	brnEditDisplayName = selector.Data("Edit Display Name", "edit_display_name")
+	btnJoinMatchmaking = selector.Data("Start game", "btnJoinMatchmaking")
 )

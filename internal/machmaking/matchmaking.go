@@ -4,18 +4,16 @@ import (
 	"context"
 	_ "embed"
 	"errors"
-	"slices"
 	"strconv"
-	"strings"
 	"time"
 
+	"fmt"
+
 	"github.com/google/uuid"
-	"github.com/samber/lo"
 	"github.com/mohammaddv/telegram-game/internal/entity"
 	"github.com/mohammaddv/telegram-game/internal/repository"
 	"github.com/redis/rueidis"
 	"github.com/sirupsen/logrus"
-	"fmt"
 )
 
 //go:embed matchmaking.lua
@@ -23,20 +21,20 @@ var matchmakingScript string
 
 var (
 	ErrBadRedisResponse = errors.New("bad redis response")
-	ErrTimeout = errors.New("timeout")
+	ErrTimeout          = errors.New("timeout")
 )
 
 type Matchmaking interface {
-	Join(ctx context.Context, userId int64, timeout time.Duration) (entity.Lobby, error)
+	Join(ctx context.Context, userId int64, timeout time.Duration) (entity.Lobby, bool, error)
 	Leave(ctx context.Context, lobby entity.Lobby) error
 }
 
-// var _ Matchmaking = &RedisMatchmaking{}
+var _ Matchmaking = &RedisMatchmaking{}
 
 type RedisMatchmaking struct {
 	redisClient       rueidis.Client
 	matchmakingScript *rueidis.Lua
-	lobby repository.LobbyRepository
+	lobby             repository.LobbyRepository
 }
 
 func NewRedisMatchmaking(redisClient rueidis.Client, lobby repository.LobbyRepository) *RedisMatchmaking {
@@ -44,71 +42,86 @@ func NewRedisMatchmaking(redisClient rueidis.Client, lobby repository.LobbyRepos
 	return &RedisMatchmaking{
 		redisClient:       redisClient,
 		matchmakingScript: script,
-		lobby: lobby,
+		lobby:             lobby,
 	}
 }
 
 type joinLobbyPubSubResponse struct {
-	err error
+	err     error
 	lobbyId string
 }
 
-func (r *RedisMatchmaking) Join(ctx context.Context, userId int64, timeout time.Duration) (entity.Lobby, error) {
-	waitingLobbyCtx, lobbyContextCancel := context.WithTimeout(context.Background(), timeout)
+func (r *RedisMatchmaking) Join(ctx context.Context, userId int64, timeout time.Duration) (entity.Lobby, bool, error) {
 
-	defer lobbyContextCancel()
-	responseChan := make(chan joinLobbyPubSubResponse, 1)
+	defer func() {
+		removeFromQueue := r.redisClient.B().Zrem().Key("matchmaking").Member(strconv.FormatInt(userId, 10)).Build()
+		r.redisClient.Do(ctx, removeFromQueue)
+	}()
 
-	go r.redisClient.Receive(waitingLobbyCtx, r.redisClient.B().Subscribe().Channel("matchmaking").Build(), func(msg rueidis.PubSubMessage) {
-		split := strings.Split(msg.Message, ":")
-		lobbyId := split[0]
-		users := lo.Map(strings.Split(split[1], ","), func(item string, _ int) int64 {
-			id, _ := strconv.ParseInt(item, 10, 64)
-			return id
-		})
-
-		if !slices.Contains(users, userId) {
-			return
-		}
-
-		responseChan <- joinLobbyPubSubResponse{
-			lobbyId: lobbyId,
-		}
-
-		
-	})
-	
 	resp, err := r.matchmakingScript.Exec(ctx, r.redisClient,
 		[]string{"matchmaking", "matchmaking"},
-		[]string{"4", strconv.FormatInt(
-			time.Now().Add(-time.Minute*10).Unix(), 10),
-			uuid.New().String(),
-			strconv.FormatInt(userId, 10),
-			strconv.FormatInt(time.Now().Unix(), 10),
-			strconv.FormatInt(userId, 10),
+		[]string{fmt.Sprint(MaxLobbyMembers - 1),
+			strconv.FormatInt(time.Now().Add(-time.Minute*2).Unix(), 10),
+			uuid.New().String(), strconv.FormatInt(userId, 10),
 			strconv.FormatInt(time.Now().Unix(), 10),
 		}).ToArray()
 	if err != nil {
 		logrus.WithError(err).Errorln("failed to join matchmaking")
-		return entity.Lobby{}, err
+		return entity.Lobby{}, false, err
 	}
 
 	// inside a queue: we must listen to the pubsub channel for the lobby id
 	if len(resp) == 1 {
-
-		select {
-		case pubSubResponse := <-responseChan:
-			return r.lobby.Get(ctx, entity.NewID("lobby", pubSubResponse.lobbyId))
-		case <-waitingLobbyCtx.Done():
-			return entity.Lobby{}, ErrTimeout
+		cmd := r.redisClient.B().Brpop().
+			Key(fmt.Sprintf("matchmaking:#{userId}")).Timeout(timeout.Seconds()).Build()
+		result, err := r.redisClient.Do(ctx, cmd).AsStrSlice()
+		if err != nil {
+			if errors.Is(err, rueidis.Nil) {
+				return entity.Lobby{}, false, ErrTimeout
+			}
+			logrus.WithError(err).Errorln("failed to listen to matchmaking")
+			return entity.Lobby{}, false, err
 		}
+		if len(result) < 2 {
+			return entity.Lobby{}, false, ErrTimeout
+		}
+		lobby, err := r.lobby.Get(ctx, entity.NewID("lobby", result[1]))
+		return lobby, false, err
 	}
 
 	// found a lobby: we have created a lobby and returned the lobby id and the participants
 	if len(resp) == 3 {
 		lobbyId, _ := resp[1].ToString()
-		return r.lobby.Get(ctx, entity.NewID("lobby", lobbyId))
+		lobby, err := r.lobby.Get(ctx, entity.NewID("lobby", lobbyId))
+		return lobby, true, err
 	}
 
-	return entity.Lobby{}, ErrBadRedisResponse
+	return entity.Lobby{}, false, ErrBadRedisResponse
+}
+
+func (r *RedisMatchmaking) Leave(ctx context.Context, lobby entity.Lobby) error {
+	// Get the current lobby state
+	currentLobby, err := r.lobby.Get(ctx, entity.NewID("lobby", lobby.ID))
+	if err != nil {
+		if errors.Is(err, repository.ErrorNotFound) {
+			// Lobby already doesn't exist, nothing to do
+			return nil
+		}
+		return err
+	}
+
+	// Mark lobby as inactive/closed
+	currentLobby.State = "closed"
+	if err := r.lobby.Save(ctx, currentLobby); err != nil {
+		logrus.WithError(err).Errorln("failed to update lobby state")
+		return err
+	}
+
+	// Remove users from matchmaking queue if they're still in it
+	for _, participantID := range currentLobby.Participants {
+		removeFromQueue := r.redisClient.B().Zrem().Key("matchmaking").Member(strconv.FormatInt(participantID, 10)).Build()
+		r.redisClient.Do(ctx, removeFromQueue)
+	}
+
+	return nil
 }

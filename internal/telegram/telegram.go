@@ -6,19 +6,22 @@ import (
 	"github.com/sirupsen/logrus"
 	"gopkg.in/telebot.v3"
 	"time"
+	"github.com/mohammaddv/telegram-game/internal/machmaking"
 )
 
 type Telegram struct {
 	App        *service.App
 	bot        *telebot.Bot
 	TelePrompt *TelePrompt.TelePrompt
+	mm         machmaking.Matchmaking
 }
 
-func NewTelegram(app *service.App, apiKey string) (*Telegram, error) {
+func NewTelegram(app *service.App, mm machmaking.Matchmaking, apiKey string) (*Telegram, error) {
 	
 	t := &Telegram{
 		App:        app,
 		TelePrompt: TelePrompt.NewTelePrompt(),
+		mm: mm,
 	}
 
 	pref := telebot.Settings{

@@ -10,6 +10,7 @@ type Account struct {
 	JoinedAt    time.Time `json:"joined_at"`
 
 	State string `json:"state"`
+	CurrentLobby string `json:"current_lobby"`
 }
 
 func (a Account) EntityID() ID {
