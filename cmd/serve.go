@@ -11,6 +11,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"os"
+	"github.com/mohammaddv/telegram-game/internal/machmaking"
 )
 
 // serveCmd represents the serve command
@@ -36,8 +37,10 @@ func serve(_ *cobra.Command, _ []string) {
 		service.NewAccountService(accountRepository),
 	)
 
+	mm := machmaking.NewRedisMatchmaking(redisClient, repository.NewLobbyRedisRepository(redisClient))
+
 	// setup telegram
-	telegram, err := telegram.NewTelegram(App, os.Getenv("BOT_API"))
+	telegram, err := telegram.NewTelegram(App, mm, os.Getenv("BOT_API"))
 	if err != nil {
 		logrus.WithError(err).Errorln("failed to create telegram")
 		return

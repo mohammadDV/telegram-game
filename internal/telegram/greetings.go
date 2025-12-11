@@ -24,7 +24,7 @@ func (t *Telegram) myInfo(c telebot.Context) error {
 	account := getAccount(c)
 
 	var selector = &telebot.ReplyMarkup{}
-	selector.Inline(selector.Row(brnEditDisplayName))
+	selector.Inline(selector.Row(brnEditDisplayName, btnJoinMatchmaking))
 	return c.Send(fmt.Sprintf("Welcome, how can I help you? %s!", account.DisplayName),
 		selector,
 )
